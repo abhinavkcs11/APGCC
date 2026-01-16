@@ -69,9 +69,9 @@ class Model_builder(nn.Module):
         decoder = build_decoder(**self.cfg.MODEL.DECODER_kwargs)
         return decoder
 
-    def forward(self, samples: NestedTensor):
+    def forward(self, samples: NestedTensor, targets=None):
         features = self.encoder(samples)
-        out = self.decoder(samples, features)       
+        out = self.decoder(samples, features, targets)
         return out   # {'pred_logits', 'pred_points', 'offset'}
 
 class SetCriterion_Crowd(nn.Module):
@@ -93,7 +93,7 @@ class SetCriterion_Crowd(nn.Module):
         empty_weight[0] = self.eos_coef
         self.register_buffer('empty_weight', empty_weight)
 
-        if 'loss_aux' in self.weight_dict:
+        if 'loss_aux' not in self.weight_dict:
             self.aux_mode = False
         else:
             self.aux_mode = True
@@ -146,10 +146,13 @@ class SetCriterion_Crowd(nn.Module):
             # loc loss
             pred_points = src_outputs['pred_points'][0]
             target_points = torch.cat([t['point'] for t in targets], dim=0)
-            target_points = target_points.repeat(1, int(pred_points.shape[0]/target_points.shape[0]))
-            target_points = target_points.reshape(-1, 2)
-            loss_loc_pos = F.mse_loss(pred_points, target_points, reduction='none')
-            loss_loc_pos = loss_loc_pos.sum() / pred_points.shape[0]
+            if target_points.shape[0] > 0:
+                target_points = target_points.repeat(1, int(pred_points.shape[0]/target_points.shape[0]))
+                target_points = target_points.reshape(-1, 2)
+                loss_loc_pos = F.mse_loss(pred_points, target_points, reduction='none')
+                loss_loc_pos = loss_loc_pos.sum() / pred_points.shape[0]
+            else:
+                loss_loc_pos = torch.tensor(0.0, device=pred_points.device)
             loss_aux_pos += loss_ce_pos + self.aux_kwargs['pos_loc'] * loss_loc_pos
         loss_aux_pos /= (self.aux_number[0] + 1e-9)
 
@@ -195,7 +198,9 @@ class SetCriterion_Crowd(nn.Module):
              targets: list of dicts, such that len(targets) == batch_size.
                       The expected keys in each dict depends on the losses applied, see each loss' doc
         """
-        output1 = {'pred_logits': outputs['pred_logits'], 'pred_points': outputs['pred_points'], 'offset': outputs['offset']} 
+        output1 = {'pred_logits': outputs['pred_logits'], 'pred_points': outputs['pred_points'], 'offset': outputs['offset']}
+        if 'aux' in outputs:
+            output1['aux'] = outputs['aux']
         indices1 = self.matcher(output1, targets) # return (idx_of_pred, idx_of_gt). # pairs of indices # indices[batch] = (point_coords, gt_idx)
 
         num_points = sum(len(t["labels"]) for t in targets)

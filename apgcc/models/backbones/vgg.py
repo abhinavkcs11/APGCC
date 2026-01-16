@@ -22,8 +22,8 @@ model_urls = {
 }
 
 model_paths = {
-    'vgg16_bn': '/mnt/191/c/torch/vgg16/vgg16_bn-6c64b313.pth',
-    'vgg16': '/mnt/191/c/torch/vgg16/vgg16-397923af.pth',
+    'vgg16_bn': 'https://download.pytorch.org/models/vgg16_bn-6c64b313.pth',
+    'vgg16': 'https://download.pytorch.org/models/vgg16-397923af.pth',
 }
 
 class VGG(nn.Module):
@@ -94,7 +94,7 @@ def _vgg(arch, cfg, batch_norm, pretrained, progress, sync=False, **kwargs):
         kwargs['init_weights'] = False
     model = VGG(make_layers(cfgs[cfg], batch_norm=batch_norm, sync=sync), **kwargs)
     if pretrained:
-        state_dict = torch.load(model_paths[arch])
+        state_dict = torch.hub.load_state_dict_from_url(model_paths[arch], progress=progress)
         model.load_state_dict(state_dict)
     return model
 
