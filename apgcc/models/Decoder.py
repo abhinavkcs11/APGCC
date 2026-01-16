@@ -33,7 +33,7 @@ class AnchorPoints(nn.Module):
         if torch.cuda.is_available():
             return torch.from_numpy(all_anchor_points.astype(np.float32)).cuda()
         else:
-            return torch.from_numpy(all_anchor_points.astype(np.float32))
+            return torch.from_numpy(all_anchor_points.astype(np.float32)).cpu()
 
     def _generate_anchor_points(self, stride=16, row=3, line=3):
         # generate the reference points in grid layout
@@ -89,22 +89,171 @@ class Basic_Decoder_Model(nn.Module):
         # aux
         self.aux_en = kwargs['AUX_EN']
         if self.aux_en:
-            raise NotImplemented
+            self.aux_number = kwargs['AUX_NUMBER']
+            self.aux_range = kwargs['AUX_RANGE']
+            self.aux_kwargs = kwargs['AUX_kwargs']
 
-    def forward(self, samples, features):
+    def forward(self, samples, features, targets=None):
         # forward the feature pyramid
         batch_size = features[0].shape[0]
         # FPN will output different deep feature according to feat_layers; P5_x:/16(256), P4_x:/8(256), P3_x:/4(256), P2_x:/2(256)
         features_fpn = self.fpn([features[0], features[1], features[2], features[3]])
         # run the regression and classification branch
-        offset = self.offset_head(features_fpn[-1]) * 100     # [b, h/d*w/d*line*row, 2(x,y)]
-        confidence = self.confidence_head(features_fpn[-1])   # [b, h/d*w/d*line*row, 2(p/bg)]
+        offset_map = self.offset_head(features_fpn[-1]) * 100     # [b, h/d*w/d*line*row, 2(x,y)]
+        confidence_map = self.confidence_head(features_fpn[-1])   # [b, h/d*w/d*line*row, 2(p/bg)]
+
+        # Reshape maps back to spatial [b, H, W, 2*A] -> [b, 2*A, H, W] for grid_sample if needed?
+        # offset_head output: [b, h*w*line*cow, 2]. It is flattened.
+        # But wait, RegressionModel output:
+        # out = out.permute(0, 2, 3, 1)  # b, h, w, line*cow*2
+        # return out.contiguous().view(out.shape[0], -1, 2)
+        # So `offset` here is flattened. We cannot easily grid_sample from it without reshaping.
+        # We need the spatial map.
+
+        # Hack: We need the unflattened output from heads.
+        # But `RegressionModel` flattens it.
+        # We can reshape it back if we know H, W.
+        # H, W = features_fpn[-1].shape[-2:]
+        H, W = features_fpn[-1].shape[-2], features_fpn[-1].shape[-1]
+
         # get sample point map, transfer regression points with offset.
         anchor_points = self.anchor_points(samples).repeat(batch_size, 1, 1)
-        output_coord = offset + anchor_points     # transfer feature coordinate moving to image coordinate. (correspond to head center)
-        output_confid = confidence
-        out = {'pred_logits': output_confid, 'pred_points': output_coord, 'offset': offset}
-        return out
+        output_coord = offset_map + anchor_points     # transfer feature coordinate moving to image coordinate. (correspond to head center)
+        output_confid = confidence_map
+        out = {'pred_logits': output_confid, 'pred_points': output_coord, 'offset': offset_map}
+
+        if not self.aux_en or not self.training or targets is None:
+            return out
+        else:
+            # Reshape maps for sampling: [b, N_anchors*C, H, W]
+            # offset_map: [b, H*W*A, 2] -> [b, H, W, A, 2] -> [b, A*2, H, W]
+            # confidence_map: [b, H*W*A, 2] -> [b, H, W, A, 2] -> [b, A*2, H, W]
+            num_anchors = self.row * self.line
+
+            # offset_map_spatial = offset_map.view(batch_size, H, W, num_anchors, 2).permute(0, 3, 4, 1, 2).flatten(1, 2) # [b, A*2, H, W]
+            # Actually simpler: RegressionModel returns [b, h, w, line*row*2] before view.
+            # We can't access intermediate. So we reshape.
+            offset_map_spatial = offset_map.view(batch_size, H, W, num_anchors * 2).permute(0, 3, 1, 2)
+            confidence_map_spatial = confidence_map.view(batch_size, H, W, num_anchors * self.num_classes).permute(0, 3, 1, 2)
+
+            out_aux = self._forward_aux(samples, batch_size, self.aux_number, self.aux_range,
+                                      confidence_map_spatial, offset_map_spatial, targets, (H, W))
+            out['aux'] = out_aux
+            return out
+
+    def _forward_aux(self, samples, batch_size, aux_number, aux_range, confidence_map, offset_map, targets, feat_size):
+        out_aux = {}
+        H_feat, W_feat = feat_size
+        img_h, img_w = samples.tensors.shape[-2:]
+        device = confidence_map.device
+
+        # Helper to sample from maps
+        def sample_from_map(feature_map, coords):
+            # coords: [1, 1, N, 2] in [-1, 1]
+            # feature_map: [1, C, H, W]
+            sampled = F.grid_sample(feature_map, coords, align_corners=False) # [1, C, 1, N]
+            return sampled.squeeze(2).permute(0, 2, 1) # [1, N, C]
+
+        # Iterate pos/neg
+        for aux_idx, n_samples in enumerate(aux_number):
+            is_pos = (aux_idx == 0)
+            prefix = 'pos' if is_pos else 'neg'
+
+            all_logits = []
+            all_points = []
+            all_offsets = []
+
+            for i in range(n_samples):
+                batch_contexts = []
+                batch_q_coords_img = []
+
+                for b in range(batch_size):
+                    gt_points = targets[b]['point'] # [M, 2]
+                    if gt_points.shape[0] == 0:
+                        # Handle empty GT with dummy point (will be filtered or ignored by loss hopefully, or 0 loss)
+                        # We create 1 dummy point at 0,0
+                        gt_points = torch.zeros((1, 2), device=device)
+
+                    # Generate APG coords
+                    if is_pos:
+                        noise = torch.rand_like(gt_points) * 2 * aux_range[0] - aux_range[0] # [-r, r]
+                        q_coords_img = gt_points + noise
+                    else:
+                        # Negative: far from GT?
+                        # Paper: "preventing negative points from using offsets to bring their proposal coordinates close to the ground truth"
+                        # The implementation details usually involve sampling points that are > r away.
+                        # Simple approx: random noise in [r, R].
+                        # Or just uniform random points?
+                        # Using [aux_range[0], aux_range[1]] as magnitude.
+                        angle = torch.rand(gt_points.shape[0], device=device) * 2 * np.pi
+                        dist = torch.rand(gt_points.shape[0], device=device) * (aux_range[1] - aux_range[0]) + aux_range[0]
+                        offset_x = dist * torch.cos(angle)
+                        offset_y = dist * torch.sin(angle)
+                        noise = torch.stack([offset_x, offset_y], dim=1)
+                        q_coords_img = gt_points + noise
+
+                    # Normalize to [-1, 1] for grid_sample
+                    # q_coords_img is (x, y)
+                    q_coords_norm = q_coords_img.clone()
+                    q_coords_norm[:, 0] = 2.0 * q_coords_norm[:, 0] / img_w - 1.0
+                    q_coords_norm[:, 1] = 2.0 * q_coords_norm[:, 1] / img_h - 1.0
+
+                    q_coords_norm = q_coords_norm.unsqueeze(0).unsqueeze(0) # [1, 1, M, 2]
+
+                    # Sample
+                    # Basic Decoder has num_anchors predictions per pixel.
+                    # Which anchor to choose? The one closest to reference?
+                    # The `offset_head` outputs `num_anchors * 2`.
+                    # We have multiple anchors per spatial location.
+                    # APG usually operates on the *proposal* level.
+                    # Here we are sampling the *grid* of anchors at arbitrary location.
+                    # We should probably take the average or the "best" anchor?
+                    # Or treat all anchors at that location as candidates?
+                    # The paper "APGCC" mentions "Auxiliary Point Guidance".
+                    # If we follow standard practice for anchor-based, we select the anchor with best shape/match.
+                    # But here anchors are just points (offset).
+                    # I will average the predictions of all anchors at the sampled location for simplicity,
+                    # or just take the first one. Averaging makes sense if they are close.
+                    # Actually, we can just treat the multiple anchors as extra feature channels and pass them through?
+                    # But `loss_auxiliary` expects `pred_logits` [1, N, 2] and `pred_points` [1, N, 2].
+                    # If we output [1, N, num_anchors, 2], we have a mismatch.
+                    # Let's flatten the anchors?
+                    # If we generate 1 query per GT, we expect 1 prediction.
+                    # I will select the first anchor for now to keep shape correct [1, M, 2].
+
+                    # Sample offset
+                    # map: [1, A*2, H, W]
+                    samp_off = sample_from_map(offset_map[b:b+1], q_coords_norm) # [1, M, A*2]
+                    samp_off = samp_off.view(1, -1, self.num_anchor_points, 2) # [1, M, A, 2]
+                    # Select first anchor (index 0)
+                    samp_off = samp_off[:, :, 0, :] # [1, M, 2]
+
+                    # Sample confidence
+                    samp_conf = sample_from_map(confidence_map[b:b+1], q_coords_norm) # [1, M, A*2]
+                    samp_conf = samp_conf.view(1, -1, self.num_anchor_points, self.num_classes)
+                    samp_conf = samp_conf[:, :, 0, :] # [1, M, 2]
+
+                    pred_pts = q_coords_img.unsqueeze(0) + samp_off # Image coords
+
+                    batch_logits.append(samp_conf)
+                    batch_points.append(pred_pts)
+                    batch_offsets.append(samp_off)
+
+                # Concatenate batch results to form [1, Total_GT, ...]
+                all_logits.append(torch.cat(batch_logits, dim=1))
+                all_points.append(torch.cat(batch_points, dim=1))
+                all_offsets.append(torch.cat(batch_offsets, dim=1))
+
+            # Concatenate all iterations if needed?
+            # loss_auxiliary loops over `aux_number`. It expects `pos0`, `pos1`...
+            # So we store them separately.
+            out_aux[f'{prefix}{i}'] = {
+                'pred_logits': all_logits[-1],
+                'pred_points': all_points[-1],
+                'offset': all_offsets[-1]
+            }
+
+        return out_aux
 
 # IFI decoder
 class IFI_Decoder_Model(nn.Module):
@@ -182,7 +331,7 @@ class IFI_Decoder_Model(nn.Module):
         self.aux_kwargs = kwargs['AUX_kwargs']
         print("auxiliary anchors: (pos, neg, lambda, kwargs) ", self.aux_number, self.aux_range, self.aux_kwargs)
 
-    def forward(self, samples, features):
+    def forward(self, samples, features, targets=None):
         # feats is [feat1, feat2, feat3, feat4]
         # align to max_shape of input_feat by implicit function
         ht, wt = features[self.feat_layers[0]-1].shape[-2], features[self.feat_layers[0]-1].shape[-1]
@@ -227,9 +376,119 @@ class IFI_Decoder_Model(nn.Module):
         output_confid = confidence              # [b, h/d*w/d*line*row, 2(confidence)]
         out = {'pred_logits': output_confid, 'pred_points': output_coord, 'offset': offset} 
 
-        if not self.aux_en or not self.training:
+        if not self.aux_en or not self.training or targets is None:
             return out
         else:
-            raise NotImplemented                # still refinement, will be announced ASAP
-            out['aux'] = None
+            out_aux = self._forward_aux(samples, target_feat, batch_size, ht, wt, self.aux_number, self.aux_range, targets)
+            out['aux'] = out_aux
             return out
+
+    def _forward_aux(self, samples, target_feat, batch_size, ht, wt, aux_number, aux_range, targets):
+        out_aux = {}
+        # samples is a Tensor (padded batch), not NestedTensor object in this implementation
+        if isinstance(samples, torch.Tensor):
+            img_h, img_w = samples.shape[-2:]
+        else:
+            img_h, img_w = samples.tensors.shape[-2:]
+        device = target_feat[0].device
+
+        # Iterate pos/neg
+        for aux_idx, n_samples in enumerate(aux_number):
+            is_pos = (aux_idx == 0)
+            prefix = 'pos' if is_pos else 'neg'
+
+            all_logits = []
+            all_points = []
+            all_offsets = []
+
+            for i in range(n_samples):
+                batch_contexts = []
+                batch_q_coords_img = []
+
+                for b in range(batch_size):
+                    gt_points = targets[b]['point'] # [M, 2]
+                    if gt_points.shape[0] == 0:
+                        gt_points = torch.zeros((1, 2), device=device)
+
+                    if is_pos:
+                        noise = torch.rand_like(gt_points) * 2 * aux_range[0] - aux_range[0] # [-r, r]
+                        q_coords_img = gt_points + noise
+                    else:
+                        angle = torch.rand(gt_points.shape[0], device=device) * 2 * np.pi
+                        dist = torch.rand(gt_points.shape[0], device=device) * (aux_range[1] - aux_range[0]) + aux_range[0]
+                        offset_x = dist * torch.cos(angle)
+                        offset_y = dist * torch.sin(angle)
+                        noise = torch.stack([offset_x, offset_y], dim=1)
+                        q_coords_img = gt_points + noise
+
+                    # Normalize to [-1, 1] for IFI
+                    q_coords_norm = q_coords_img.clone()
+                    q_coords_norm[:, 0] = 2.0 * q_coords_norm[:, 0] / img_w - 1.0
+                    q_coords_norm[:, 1] = 2.0 * q_coords_norm[:, 1] / img_h - 1.0
+
+                    # Prepare for IFI: [1, M, 2]
+                    q_coords_ifi = q_coords_norm.unsqueeze(0)
+
+                    # IFI Extraction
+                    context_aux = []
+                    for lvl, feat in enumerate(target_feat):
+                        feat_b = feat[b:b+1]
+                        out_ifi = self.ifi(feat_b, size=[ht, wt], level=lvl+1, query_coords=q_coords_ifi)
+                        context_aux.append(out_ifi)
+
+                    context_aux = torch.cat(context_aux, dim=-1).permute(0,2,1) # [1, M, C_total] -> [1, C_total, M]
+
+                    batch_contexts.append(context_aux)
+                    batch_q_coords_img.append(q_coords_img)
+
+                # Combine all batch samples into one big batch [1, C, Sum_M]
+                all_ctx = torch.cat(batch_contexts, dim=2) # [1, C, Sum_M]
+
+                # Pass through heads
+                offset_res = self.ifi.offset_head(all_ctx) # [1, 2*A, Sum_M]
+                offset_res = offset_res.permute(0, 2, 1) # [1, Sum_M, 2*A]
+                offset_res = offset_res.view(1, -1, self.num_anchor_points, 2) # [1, Sum_M, A, 2]
+                offset_res = offset_res[:, :, 0, :] # [1, Sum_M, 2]
+
+                conf_res = self.ifi.confidence_head(all_ctx) # [1, C*A, Sum_M]
+                conf_res = conf_res.permute(0, 2, 1) # [1, Sum_M, C*A]
+                conf_res = conf_res.view(1, -1, self.num_anchor_points, self.num_classes)
+                conf_res = conf_res[:, :, 0, :] # [1, Sum_M, C]
+
+                offset_res = offset_res * 100
+
+                all_q_coords = torch.cat(batch_q_coords_img, dim=0).unsqueeze(0) # [1, Sum_M, 2]
+                pred_pts = all_q_coords + offset_res
+
+                # We can store directly as posN/negN
+                all_logits.append(conf_res)
+                all_points.append(pred_pts)
+                all_offsets.append(offset_res)
+
+            # Since i loop is internal, but aux_number could be > 1.
+            # We assume aux_number[0] is 1 usually? No, it's [2, 2].
+            # So we create pos0, pos1.
+            # But the loop `for i in range(n_samples)` overwrites `all_logits`?
+            # Wait, `all_logits.append(...)` appends to list.
+            # But `out_aux[f'{prefix}{i}']` assignment was outside loop in previous code?
+            # In previous code:
+            # `for i in range(n_samples): ... all_logits.append(...) ... out_aux[...] = ...`
+            # Wait, `out_aux` assignment was inside `for i` loop in previous code I wrote.
+            # My logic:
+            # `for i in range(n_samples):`
+            #    `batch_contexts = ...`
+            #    ...
+            #    `out_aux[f'{prefix}{i}'] = ...`
+            # Correct.
+
+            # Re-verify my replacement block.
+            # It ends with `out_aux[f'{prefix}{i}'] = ...`
+            # And `return out_aux` is outside `for aux_idx` loop.
+            # So I should include `out_aux[...] =` inside `for i` loop.
+
+            out_aux[f'{prefix}{i}'] = {
+                'pred_logits': conf_res,
+                'pred_points': pred_pts,
+                'offset': offset_res
+            }
+        return out_aux

@@ -43,7 +43,7 @@ def main():
     # Initial Config and environment
     cfg = parse_args()
     os.environ["CUDA_VISIBLE_DEVICES"] = '{}'.format(cfg.GPU_ID)
-    device = torch.device('cuda')
+    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
     seed = cfg.SEED
     if seed != None:
         g = torch.Generator()
@@ -103,8 +103,12 @@ def train(cfg):
 
     # Building the Model & Optimizer
     model, criterion = build_model(cfg=cfg, training=True)
-    model.cuda()
-    criterion.cuda()
+    if torch.cuda.is_available():
+        model.cuda()
+        criterion.cuda()
+    else:
+        model.cpu()
+        criterion.cpu()
 
     # Build Trainier
     trainer = Trainer(cfg, model, train_dl, val_dl, criterion)

@@ -273,13 +273,13 @@ class ifi_simfpn(nn.Module):
         self.confidence_head = nn.Sequential(*confidence_head_list)
         self.offset_head = nn.Sequential(*offset_head_list)
 
-    def forward(self, x, size, level=0, after_cat=False):
+    def forward(self, x, size, level=0, after_cat=False, query_coords=None):
         h, w = size
         if not after_cat:
             if not self.local:
                 if self.unfold:
                     x = F.unfold(x, 3, padding=1).view(x.shape[0],x.shape[1]*9, x.shape[2], x.shape[3])
-                rel_coord, q_feat = ifi_feat(x, [h, w])
+                rel_coord, q_feat = ifi_feat(x, [h, w], query_coords=query_coords)
                 if self.ultra_pe:
                     rel_coord = eval('self.pos'+str(level))(rel_coord)
                 elif self.learn_pe:
@@ -288,7 +288,7 @@ class ifi_simfpn(nn.Module):
             else:
                 if self.unfold:
                     x = F.unfold(x, 3, padding=1).view(x.shape[0],x.shape[1]*9, x.shape[2], x.shape[3])
-                rel_coord_list, q_feat_list, area_list = ifi_feat(x, [h, w],  local=True, stride=self.stride)
+                rel_coord_list, q_feat_list, area_list = ifi_feat(x, [h, w],  local=True, stride=self.stride, query_coords=query_coords)
                 total_area = torch.stack(area_list).sum(dim=0)
                 context_list = []
                 for rel_coord, q_feat, area in zip(rel_coord_list, q_feat_list, area_list):
@@ -400,7 +400,7 @@ def make_coord(shape, ranges=None, flatten=True):
     # print("Coord:", ret.size())
     return ret
 
-def ifi_feat(res, size, stride=1, local=False):
+def ifi_feat(res, size, stride=1, local=False, query_coords=None):
     '''
     res is input feature map, size is target scale (h, w)
     rel_coord is target mapping with feature coords.
@@ -409,12 +409,24 @@ def ifi_feat(res, size, stride=1, local=False):
     # local is define local patch: 3*3 mapping near by center point.
     bs, hh, ww = res.shape[0], res.shape[-2], res.shape[-1]
     h , w = size
-    coords = (make_coord((h,w)).cuda().flip(-1) + 1) / 2
-    #coords = (make_coord((h,w)).flip(-1) + 1) / 2
-    coords = coords.unsqueeze(0).expand(bs, *coords.shape)
-    coords = (coords*2-1).flip(-1)
 
-    feat_coords = make_coord((hh,ww), flatten=False).cuda().permute(2, 0, 1) .unsqueeze(0).expand(res.shape[0], 2, *(hh,ww))
+    if query_coords is not None:
+        # query_coords is expected to be [bs, N, 2] in (x, y) format, range [-1, 1]
+        # We need to flip to (y, x) to match internal logic
+        coords = query_coords.flip(-1)
+    else:
+        if torch.cuda.is_available():
+            coords = (make_coord((h,w)).cuda().flip(-1) + 1) / 2
+        else:
+            coords = (make_coord((h,w)).cpu().flip(-1) + 1) / 2
+        #coords = (make_coord((h,w)).flip(-1) + 1) / 2
+        coords = coords.unsqueeze(0).expand(bs, *coords.shape)
+        coords = (coords*2-1).flip(-1)
+
+    if torch.cuda.is_available():
+        feat_coords = make_coord((hh,ww), flatten=False).cuda().permute(2, 0, 1) .unsqueeze(0).expand(res.shape[0], 2, *(hh,ww))
+    else:
+        feat_coords = make_coord((hh,ww), flatten=False).cpu().permute(2, 0, 1) .unsqueeze(0).expand(res.shape[0], 2, *(hh,ww))
 
     if local:
         vx_list = [-1, 1]
